@@ -4,7 +4,7 @@
 ═══════════════════════════════════════════════════════════════════ */
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js/+esm";
 
-const SUPABASE_URL  = "https://dcngwbxammifcvkxyina.supabase.co";   // e.g. https://xxxx.supabase.co
+const SUPABASE_URL  = "https://dcngwbxammifcvkxyina.supabase.co";
 const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRjbmd3YnhhbW1pZmN2a3h5aW5hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExOTkzMDYsImV4cCI6MjA5Njc3NTMwNn0.i3YpZtLV_wba3mDBfeq9hdBy75EE-j_hHAMg8mLod68";
 const sb            = createClient(SUPABASE_URL, SUPABASE_ANON);
 
@@ -1552,11 +1552,13 @@ async function processReturn(saleId, returnedItems, refundAmount, method, notes)
 
 
 function receiptPreview(sale) {
+  if (!sale) return "";
   const t = currentTenant();
+  const items = sale.items || [];
   return `<div class="receipt-preview"><center><strong>${t.name}</strong><br>${t.address}<br>${t.phone}</center><hr>
-    Receipt ${sale.receiptNo}<br>Date ${new Date(sale.date).toLocaleString()}<br>Cashier ${sale.cashier}<hr>
-    ${sale.items.map(i=>`${i.name}<br>${i.qty} × ${money(i.soldPrice,t.currency)}${i.discount?` (disc ${money(i.discount,t.currency)})`:""}`)  .join("<br>")}
-    <hr>Tax ${money(sale.tax,t.currency)}<br><strong>Total ${money(sale.total,t.currency)}</strong><br>Payment ${sale.payment}<hr><center>${t.receiptFooter}</center>
+    Receipt ${sale.receiptNo || ""}<br>Date ${sale.date ? new Date(sale.date).toLocaleString() : ""}<br>Cashier ${sale.cashier || ""}<hr>
+    ${items.map(i=>`${i.name || ""}<br>${i.qty || 1} × ${money(i.soldPrice,t.currency)}${i.discount?` (disc ${money(i.discount,t.currency)})`:""}`)  .join("<br>")}
+    <hr>Tax ${money(sale.tax,t.currency)}<br><strong>Total ${money(sale.total,t.currency)}</strong><br>Payment ${sale.payment || ""}<hr><center>${t.receiptFooter}</center>
   </div>`;
 }
 
