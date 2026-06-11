@@ -1,0 +1,2153 @@
+/* ═══════════════════════════════════════════════════════════════════
+   RetailOS — Shop App
+   Backend: Supabase (replaces IndexedDB + Google Sheets)
+═══════════════════════════════════════════════════════════════════ */
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js/+esm";
+
+const SUPABASE_URL  = "https://kxmovywgshyltwusghhj.supabase.co";   // e.g. https://xxxx.supabase.co
+const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt4bW92eXdnc2h5bHR3dXNnaGhqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExODM2OTIsImV4cCI6MjA5Njc1OTY5Mn0.JGDedCaow_Vg5Pk5RC6XprzKmRsaCCUNGWg1TaWAGLg";
+const sb            = createClient(SUPABASE_URL, SUPABASE_ANON);
+
+const money  = (v, sym = "Rs.") => `${sym} ${Number(v||0).toLocaleString(undefined,{maximumFractionDigits:0})}`;
+const params = new URLSearchParams(location.search);
+
+// ── App state (no tenantId needed — single shop per Supabase project) ──
+const state = {
+  route:        params.get("route") || "pos",
+  adminModule:  "dashboard",
+  role:         "Business Owner",
+  theme:        localStorage.getItem("retailos-theme") || "light",
+  online:       navigator.onLine,
+  filter:       "",
+  category:     "All",
+  cart:         [],
+  data:         { tickets:[], sales:[], employees:[], udhar:[], returns:[], config:{}, conflicts:[], inventory:[] },
+  modal:        null,
+  installPrompt:null,
+  settingsTab:  "branding",
+  checkoutPayment: "Cash",
+  cartTicketId:    null,
+  udharName:       "",
+  udharPhone:      "",
+};
+
+// ── Session (employee logged in via PIN) ──
+let SESSION = { employee: null, loginSkipped: false };
+
+// ── Config cache (from shop_config table) ──
+let CFG = {
+  admin_password:       "1234",
+  strict_login_mode:    false,
+  discount_pin_required:true,
+  partial_udhar_allowed:true,
+  quick_components:     ["Screen","Battery","Body","Board","Camera","Mic","Speaker","Charging Port","Back Glass","SIM Tray","Power Button","Volume Button"],
+  terms_text:           "Warranty: 30 days on parts replaced.",
+  shop_name:            "FixPoint Mobile Care",
+  shop_address:         "42 Market Street, Lahore",
+  shop_phone:           "+92 300 555 0188",
+  primary_color:        "#126c5b",
+  secondary_color:      "#e9b949",
+  currency:             "Rs.",
+  tax_rate:             0,
+};
+
+function uid(p) { return `${p}-${Math.random().toString(36).slice(2,7).toUpperCase()}`; }
+
+// ── Load config from Supabase ──────────────────────────────────────
+async function loadConfig() {
+  const { data, error } = await sb.from("shop_config").select("*").single();
+  if (error) { console.warn("Config load failed, using defaults.", error.message); return; }
+  // shop_config is a single row — merge into CFG
+  Object.assign(CFG, data);
+  // quick_components may be stored as JSONB array already parsed by Supabase
+  if (typeof CFG.quick_components === "string") {
+    try { CFG.quick_components = JSON.parse(CFG.quick_components); } catch {}
+  }
+  applyBranding();
+}
+
+// ── Load all operational data ──────────────────────────────────────
+async function load() {
+  await loadConfig();
+  const fetchInventory = CFG.inventory_module_enabled
+    ? sb.from("inventory").select("*").order("name")
+    : Promise.resolve({ data: [] });
+
+  const [tickets, sales, employees, udhar, returns_, inventory_] = await Promise.all([
+    sb.from("tickets").select("*").order("id", { ascending: false }),
+    sb.from("sales").select("*").order("id", { ascending: false }),
+    sb.from("employees").select("id, name, role, status").order("name"),
+    sb.from("udhar").select("*").order("id", { ascending: false }),
+    sb.from("returns").select("*").order("id", { ascending: false }),
+    fetchInventory,
+  ]);
+  state.data = {
+    tickets:   tickets.data    || [],
+    sales:     sales.data      || [],
+    employees: employees.data  || [],
+    udhar:     udhar.data      || [],
+    returns:   returns_.data   || [],
+    inventory: inventory_.data || [],
+    conflicts: [],
+    config:    CFG,
+  };
+  applyBranding();
+  render();
+}
+
+// ── Branding from CFG (no tenant object needed) ────────────────────
+function applyBranding() {
+  document.documentElement.dataset.theme = state.theme;
+  document.documentElement.style.setProperty("--primary",   CFG.primary_color   || "#126c5b");
+  document.documentElement.style.setProperty("--secondary", CFG.secondary_color || "#e9b949");
+  document.querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", CFG.primary_color || "#126c5b");
+}
+
+// ── currentTenant shim (keep UI functions working unchanged) ───────
+function currentTenant() {
+  return {
+    name:                CFG.shop_name        || "My Shop",
+    address:             CFG.shop_address     || "",
+    phone:               CFG.shop_phone       || "",
+    whatsapp:            CFG.shop_phone       || "",
+    primaryColor:        CFG.primary_color    || "#126c5b",
+    secondaryColor:      CFG.secondary_color  || "#e9b949",
+    currency:            CFG.currency         || "Rs.",
+    taxRate:             Number(CFG.tax_rate  || 0),
+    receiptFooter:       CFG.terms_text       || "",
+    repairModuleEnabled: CFG.repair_module_enabled !== false,
+    logo:                CFG.shop_logo        || "",
+    businessDescription: CFG.shop_description || "",
+    plan:                "Premium",
+    status:              "Active",
+  };
+}
+
+// ── scoped() shim — no tenantId filtering needed anymore ──────────
+function scoped(store) {
+  if (store === "repairs") {
+    return (state.data.tickets || []).map(t => ({
+      id: t.id,
+      ticket: t.ticket_number,
+      customer: t.customer_name,
+      phone: t.customer_phone,
+      brand: t.device_brand,
+      model: t.device_model,
+      technician: t.created_by || "Counter",
+      eta: t.created_at ? new Date(t.created_at).toLocaleDateString() : "—",
+      status: t.status,
+      advance: t.advance_payment,
+    }));
+  }
+  if (store === "sales") {
+    return (state.data.sales || []).map(s => {
+      const items = (s.items_sold || []).map(i => ({
+        name: i.name,
+        qty: Number(i.qty || 1),
+        originalPrice: Number(i.original_price || i.sold_price || 0),
+        soldPrice: Number(i.sold_price || 0),
+        discount: Number(i.discount || 0),
+        reason: i.reason || "",
+      }));
+      return {
+        id: s.id,
+        receiptNo: `INV-${s.id}`,
+        customer: s.customer_name || "Walk-in",
+        payment: s.payment_method || "Cash",
+        total: Number(s.total_bill || 0),
+        discount: Number(s.discount || 0),
+        tax: Number(s.tax || 0),
+        labour: Number(s.labour_cost || 0),
+        items,
+        date: s.created_at || new Date().toISOString(),
+        cashier: s.employee_name || "Counter",
+        profit: Number(s.total_bill || 0) * 0.35, // fallback 35% profit margin
+      };
+    });
+  }
+  if (store === "employees") {
+    return state.data.employees || [];
+  }
+  if (store === "udhar") {
+    return state.data.udhar || [];
+  }
+  if (store === "returns") {
+    return state.data.returns || [];
+  }
+  if (store === "products") {
+    return (state.data.inventory || []).map(p => ({
+      id: p.id,
+      name: p.name,
+      brand: p.sku || "",
+      category: p.category || "General",
+      price: Number(p.price || 0),
+      cost: Number(p.cost || 0),
+      qty: Number(p.qty || 0),
+      min: Number(p.min_qty || 0),
+    }));
+  }
+  if (store === "customers") {
+    const custs = [];
+    const seen = new Set();
+    (state.data.sales || []).forEach(s => {
+      const name = s.customer_name?.trim();
+      if (name && name !== "Walk-in" && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        custs.push({ name, phone: "", email: "", loyalty: 10, notes: "Retail Customer" });
+      }
+    });
+    (state.data.tickets || []).forEach(t => {
+      const name = t.customer_name?.trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        custs.push({ name, phone: t.customer_phone || "", email: "", loyalty: 15, notes: "Repair Customer" });
+      }
+    });
+    return custs;
+  }
+  return [];
+}
+
+/* ── Role-based access ──────────────────────────────────────────── */
+const ACCESS = {
+  "Business Owner": ["dashboard","repairs","inventory","reports","employees","settings","pos"],
+  "Manager":        ["dashboard","repairs","inventory","reports","pos"],
+  "Cashier":        ["pos"],
+  "Technician":     ["repairs","pos"],
+};
+function can(mod) {
+  // Also gate by module toggles from CFG
+  if (mod === "repairs"   && !CFG.repair_module_enabled)    return false;
+  if (mod === "inventory" && !CFG.inventory_module_enabled) return false;
+  return ACCESS[state.role]?.includes(mod) ?? false;
+}
+
+const ADMIN_MODULES = [
+  ["dashboard", "▦", "Dashboard"],
+  ["repairs",   "◈", "Repair Tickets"],
+  ["inventory", "▤", "Inventory"],
+  ["reports",   "▧", "Reports"],
+  ["employees", "♙", "Employees"],
+  ["settings",  "◐", "Settings"],
+];
+
+/* ═══════════════════════════════════════════════════════════════════
+   SUPABASE OPERATIONS
+═══════════════════════════════════════════════════════════════════ */
+
+// ── PIN verification (never loads pin_code on GET, only verifies) ──
+async function verifyPin(pin) {
+  // We do a direct match query — pin_code never comes to the client
+  const { data, error } = await sb
+    .from("employees")
+    .select("id, name, role, status")
+    .eq("pin_code", String(pin))
+    .eq("status", "Active")
+    .single();
+  if (error || !data) return { ok: false };
+  return { ok: true, employee: { id: data.id, name: data.name, role: data.role } };
+}
+
+async function verifyAdmin(pin) {
+  return String(pin) === String(CFG.admin_password)
+    ? { ok: true }
+    : { ok: false };
+}
+
+// ── Ticket number generator ────────────────────────────────────────
+function generateTicketNumber() {
+  const year = new Date().getFullYear();
+  const rand = String(Math.floor(1000 + Math.random() * 9000));
+  return `FP-${year}-${rand}`;
+}
+
+// ── Create repair ticket ───────────────────────────────────────────
+async function createTicket(payload) {
+  const ticket_number = generateTicketNumber();
+  const { data, error } = await sb.from("tickets").insert({
+    ticket_number,
+    customer_name:   payload.customerName   || "",
+    customer_phone:  payload.customerPhone  || "",
+    device_brand:    payload.deviceBrand    || "",
+    device_model:    payload.deviceModel    || "",
+    imei:            payload.imei           || "",
+    components_noted: payload.components   || [],
+    estimated_quote: Number(payload.estimatedQuote || 0),
+    advance_payment: Number(payload.advance        || 0),
+    advance_method:  payload.advanceMethod  || "",
+    status:          "Pending",
+    technician_note: payload.technicianNote || "",
+    created_by:      SESSION.employee?.name || "Counter",
+  }).select().single();
+
+  if (error) { console.error("createTicket:", error); return { ok: false, error: error.message }; }
+  return { ok: true, data };
+}
+
+// ── Update ticket (add components at checkout, status change, decline) ──
+async function updateTicket(id, updates) {
+  // remap JS camelCase keys to Supabase snake_case column names
+  const mapped = {};
+  if (updates.components    !== undefined) mapped.components_noted = updates.components;
+  if (updates.status        !== undefined) mapped.status            = updates.status;
+  if (updates.declineReason !== undefined) mapped.decline_reason    = updates.declineReason;
+  if (updates.technicianNote!== undefined) mapped.technician_note   = updates.technicianNote;
+  if (updates.settledAt     !== undefined) mapped.settled_at        = updates.settledAt;
+
+  const { error } = await sb.from("tickets").update(mapped).eq("id", id);
+  if (error) { console.error("updateTicket:", error); return { ok: false, error: error.message }; }
+  return { ok: true };
+}
+
+// ── Employee login screen HTML ─────────────────────────────────────
+function loginScreen() {
+  return `
+    <div style="min-height:100vh;display:grid;place-items:center;background:var(--bg)">
+      <div class="card" style="width:min(380px,90vw);display:grid;gap:18px;padding:28px">
+        <div style="text-align:center">
+          <div class="logo" style="margin:0 auto 14px;width:56px;height:56px;font-size:18px">
+            ${CFG.shop_name?.slice(0,2).toUpperCase()||"FP"}
+          </div>
+          <h2>${CFG.shop_name||"RetailOS"}</h2>
+          <p class="muted">Enter your 4-digit PIN to continue</p>
+        </div>
+        <div id="pin-display"
+          style="text-align:center;font-size:34px;letter-spacing:20px;min-height:52px;
+                 border-bottom:2px solid var(--border);padding-bottom:8px">····</div>
+        <div id="pin-error" class="hidden"
+          style="color:var(--danger);text-align:center;font-size:13px">
+          Invalid PIN. Try again.
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">
+          ${[1,2,3,4,5,6,7,8,9,"⌫",0,"→"].map(k=>`
+            <button class="secondary-button"
+              style="font-size:22px;min-height:58px;border-radius:8px"
+              data-pin-key="${k}">${k}</button>`).join("")}
+        </div>
+        <button class="secondary-button" data-action="skip-login"
+          style="font-size:13px;color:var(--muted)">
+          Continue without login
+        </button>
+      </div>
+    </div>`;
+}
+
+let pinBuffer = "";
+
+function handlePinKey(key) {
+  const display = document.getElementById("pin-display");
+  const errEl   = document.getElementById("pin-error");
+  if (!display) return;
+  if (key === "⌫") {
+    pinBuffer = pinBuffer.slice(0, -1);
+  } else if (key === "→") {
+    submitPin(); return;
+  } else {
+    if (pinBuffer.length >= 4) return;
+    pinBuffer += String(key);
+  }
+  display.textContent = "●".repeat(pinBuffer.length).padEnd(4, "·");
+  if (errEl) errEl.classList.add("hidden");
+  if (pinBuffer.length === 4) submitPin();
+}
+
+async function submitPin() {
+  const res = await verifyPin(pinBuffer);
+  pinBuffer  = "";
+  if (res.ok) {
+    SESSION.employee    = res.employee;
+    SESSION.loginSkipped = false;
+    render();
+  } else {
+    const errEl   = document.getElementById("pin-error");
+    const display = document.getElementById("pin-display");
+    if (errEl)   errEl.classList.remove("hidden");
+    if (display) display.textContent = "····";
+  }
+}
+
+// ── PIN prompt modal (discount / checkout / admin / settle / return) ──
+let ppBuffer   = "";
+let ppPurpose  = "";
+let ppCallback = null;
+
+function openPinPrompt(purpose, callback) {
+  ppBuffer   = "";
+  ppPurpose  = purpose;
+  ppCallback = callback;
+  state.modal = { type: "pinPrompt", purpose };
+  render();
+}
+
+function pinPromptHTML(purpose) {
+  const label = {
+    admin:    "Admin password required",
+    settle:   "Admin PIN to settle credit",
+    return:   "Admin PIN to process return",
+    checkout: "Enter your employee PIN",
+    discount: "PIN required to apply discount",
+  }[purpose] || "Verify identity";
+  return `
+    <div class="modal" style="max-width:340px">
+      <h2>${label}</h2>
+      <div id="pp-display"
+        style="text-align:center;font-size:30px;letter-spacing:16px;min-height:48px;
+               border-bottom:2px solid var(--border);padding-bottom:8px;margin:10px 0">····</div>
+      <div id="pp-error" class="hidden"
+        style="color:var(--danger);text-align:center;font-size:13px;margin-bottom:8px">
+        Wrong PIN.
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+        ${[1,2,3,4,5,6,7,8,9,"⌫",0,"✓"].map(k=>`
+          <button class="secondary-button"
+            style="font-size:20px;min-height:50px"
+            data-pp-key="${k}">${k}</button>`).join("")}
+      </div>
+      <div class="modal-actions" style="margin-top:10px">
+        <button class="secondary-button" data-close>Cancel</button>
+      </div>
+    </div>`;
+}
+
+function handlePpKey(key) {
+  const display = document.getElementById("pp-display");
+  const errEl   = document.getElementById("pp-error");
+  if (!display) return;
+  if (key === "⌫") {
+    ppBuffer = ppBuffer.slice(0, -1);
+  } else if (key === "✓") {
+    submitPp(); return;
+  } else {
+    if (ppBuffer.length >= 4) return;
+    ppBuffer += String(key);
+  }
+  display.textContent = "●".repeat(ppBuffer.length).padEnd(4, "·");
+  if (errEl) errEl.classList.add("hidden");
+  if (ppBuffer.length === 4) submitPp();
+}
+
+async function submitPp() {
+  const pin = ppBuffer;
+  ppBuffer  = "";
+  let res;
+  if (["admin","settle","return"].includes(ppPurpose)) {
+    res = await verifyAdmin(pin);
+    if (res.ok) { state.modal = null; ppCallback && ppCallback(pin, null); }
+  } else {
+    res = await verifyPin(pin);
+    if (res.ok) { state.modal = null; ppCallback && ppCallback(pin, res.employee); }
+  }
+  if (!res.ok) {
+    const errEl   = document.getElementById("pp-error");
+    const display = document.getElementById("pp-display");
+    if (errEl)   errEl.classList.remove("hidden");
+    if (display) display.textContent = "····";
+  }
+}
+
+/* ── Print helper ───────────────────────────────────────────────── */
+function printThermal(contentHtml) {
+  const old = document.getElementById("thermal-frame");
+  if (old) old.remove();
+  const iframe = document.createElement("iframe");
+  iframe.id    = "thermal-frame";
+  Object.assign(iframe.style, {
+    position:"fixed", top:"-9999px", left:"-9999px",
+    width:"80mm", height:"1px", border:"none",
+  });
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument || iframe.contentWindow.document;
+  doc.open();
+  doc.write(`<!DOCTYPE html><html><head><meta charset="UTF-8">
+    <style>
+      *    { box-sizing:border-box; margin:0; padding:0; }
+      body { font-family:'Courier New',Courier,monospace; font-size:12px;
+             color:#000; background:#fff; width:80mm; padding:4mm; line-height:1.6; }
+      .c   { text-align:center; }
+      .b   { font-weight:bold; }
+      .r   { text-align:right; }
+      .lg  { font-size:15px; font-weight:bold; }
+      .sm  { font-size:10px; color:#555; }
+      .row { display:flex; justify-content:space-between; }
+      .ln  { border-top:1px dashed #000; margin:5px 0; }
+      .bw  { text-align:center; margin:6px 0; }
+      @page { margin:0; size:80mm auto; }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"><\/script>
+  </head><body>
+    ${contentHtml}
+    <script>
+      window.addEventListener('load', function() {
+        if (typeof JsBarcode !== 'undefined') {
+          document.querySelectorAll('.bc').forEach(function(el) {
+            try {
+              JsBarcode(el, el.dataset.val,
+                { format:'CODE128', width:1.4, height:38, displayValue:false });
+            } catch(e) {}
+          });
+        }
+        setTimeout(function(){ window.print(); }, 400);
+      });
+    <\/script>
+  </body></html>`);
+  doc.close();
+}
+
+function buildTicketSlip(ticket) {
+  const comps = ticket.components_noted || [];
+  return `
+    ${CFG.shop_logo
+  ? `<div class="c" style="margin-bottom:4px">
+       <img src="${CFG.shop_logo}"
+         style="max-width:140px;max-height:50px;object-fit:contain">
+     </div>`
+  : ""}
+<div class="c b lg">${CFG.shop_name || "Repair Shop"}</div>
+    <div class="c sm">${CFG.shop_address || ""}</div>
+    <div class="c sm">${CFG.shop_phone   || ""}</div>
+    <div class="ln"></div>
+    <div class="c b">REPAIR TICKET</div>
+    <div class="c lg">${ticket.ticket_number}</div>
+    <div class="bw"><svg class="bc" data-val="${ticket.ticket_number}"></svg></div>
+    <div class="ln"></div>
+    <div class="row"><span>Customer</span><span>${ticket.customer_name}</span></div>
+    <div class="row"><span>Phone</span><span>${ticket.customer_phone}</span></div>
+    <div class="row"><span>Device</span>
+      <span>${ticket.device_brand} ${ticket.device_model}</span></div>
+    ${ticket.imei
+      ? `<div class="row"><span>IMEI</span><span class="sm">${ticket.imei}</span></div>`
+      : ""}
+    <div class="row"><span>Date</span>
+      <span>${new Date(ticket.created_at).toLocaleDateString()}</span></div>
+    <div class="ln"></div>
+    <div class="b">Issues Noted:</div>
+    ${comps.length
+      ? comps.map(c =>
+          `<div class="row">
+            <span>· ${c.name}</span>
+            <span class="sm">${c.condition || ""}</span>
+          </div>`).join("")
+      : `<div class="sm">No components noted yet.</div>`}
+    <div class="ln"></div>
+    <div class="row">
+      <span>Estimated Quote</span>
+      <span>${money(ticket.estimated_quote, CFG.currency)}</span>
+    </div>
+    ${Number(ticket.advance_payment) > 0 ? `
+    <div class="row">
+      <span>Advance Paid</span>
+      <span>${money(ticket.advance_payment, CFG.currency)}
+        (${ticket.advance_method})</span>
+    </div>` : ""}
+    <div class="ln"></div>
+    ${ticket.technician_note
+      ? `<div class="sm">Note: ${ticket.technician_note}</div><div class="ln"></div>`
+      : ""}
+    ${CFG.terms_text
+      ? `<div class="c sm">${CFG.terms_text}</div><div class="ln"></div>`
+      : ""}
+    <div class="c sm">Thank you for your trust.</div>`;
+}
+
+function buildReceiptSlip(sale) {
+  const items = sale.items || [];
+  return `
+    ${CFG.shop_logo
+  ? `<div class="c" style="margin-bottom:4px">
+       <img src="${CFG.shop_logo}"
+         style="max-width:140px;max-height:50px;object-fit:contain">
+     </div>`
+  : ""}
+<div class="c b lg">${CFG.shop_name || "Repair Shop"}</div>
+    <div class="c sm">${CFG.shop_address || ""}</div>
+    <div class="c sm">${CFG.shop_phone   || ""}</div>
+    <div class="ln"></div>
+    <div class="c b">RECEIPT</div>
+    <div class="c">${sale.receiptNo}</div>
+    <div class="bw"><svg class="bc" data-val="${sale.receiptNo}"></svg></div>
+    <div class="ln"></div>
+    <div class="row"><span>Date</span>
+      <span>${new Date(sale.date || sale.created_at || Date.now())
+        .toLocaleDateString()}</span></div>
+    ${sale.customer
+      ? `<div class="row"><span>Customer</span><span>${sale.customer}</span></div>`
+      : ""}
+    ${sale.cashier
+      ? `<div class="row"><span>Cashier</span><span>${sale.cashier}</span></div>`
+      : ""}
+    <div class="ln"></div>
+    ${items.map(i => `
+      <div class="row">
+        <span>${i.name}</span>
+        <span>${money(i.soldPrice * i.qty, CFG.currency)}</span>
+      </div>
+      <div class="sm row">
+        <span>  ${i.qty} × ${money(i.soldPrice, CFG.currency)}
+          ${i.discount > 0 ? ` (disc ${money(i.discount, CFG.currency)})` : ""}
+        </span>
+      </div>`).join("")}
+    <div class="ln"></div>
+    ${Number(sale.discount) > 0
+      ? `<div class="row"><span>Discount</span>
+           <span>${money(sale.discount, CFG.currency)}</span></div>` : ""}
+    ${Number(sale.labour) > 0
+      ? `<div class="row"><span>Labour</span>
+           <span>${money(sale.labour, CFG.currency)}</span></div>` : ""}
+    ${Number(sale.tax) > 0
+      ? `<div class="row"><span>Tax</span>
+           <span>${money(sale.tax, CFG.currency)}</span></div>` : ""}
+    <div class="row b lg">
+      <span>TOTAL</span>
+      <span>${money(sale.total, CFG.currency)}</span>
+    </div>
+    <div class="row"><span>Payment</span><span>${sale.payment}</span></div>
+    <div class="ln"></div>
+    <div class="c sm">${CFG.terms_text || "Thank you for your business."}</div>`;
+}
+
+function buildReturnSlip(data) {
+  return `
+    <div class="c b lg">${CFG.shop_name || "Retail Shop"}</div>
+    <div class="c sm">${CFG.shop_address || ""}</div>
+    <div class="ln"></div>
+    <div class="c b">RETURN / REFUND</div>
+    <div class="ln"></div>
+    <div class="row"><span>Original Invoice</span><span>INV-${data.saleId}</span></div>
+    <div class="row"><span>Date</span>
+      <span>${new Date().toLocaleDateString()}</span></div>
+    <div class="ln"></div>
+    ${data.items.map(i =>
+      `<div class="row">
+        <span>${i.name} × ${i.qty}</span>
+        <span>${money(i.sold_price * i.qty, CFG.currency)}</span>
+      </div>`).join("")}
+    <div class="ln"></div>
+    <div class="row b lg">
+      <span>REFUND</span>
+      <span>${money(data.refund, CFG.currency)}</span>
+    </div>
+    <div class="row"><span>Method</span><span>${data.method}</span></div>
+    <div class="ln"></div>
+    <div class="c sm">Please retain this slip for your records.</div>`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   RENDER
+═══════════════════════════════════════════════════════════════════ */
+function render() {
+  // Login gate
+  if (CFG.strict_login_mode && !SESSION.employee && !SESSION.loginSkipped) {
+    document.getElementById("app").innerHTML = loginScreen();
+    return;
+  }
+  const active = document.activeElement;
+  const focusInfo = active?.dataset?.filter ? { filter:active.dataset.filter, start:active.selectionStart, end:active.selectionEnd } : null;
+  const app    = document.getElementById("app");
+  const tenant = currentTenant();
+
+  // Cashiers can only see POS
+  if (state.role === "Cashier" || state.role === "Technician" || state.role === "Inventory Staff") {
+    if (state.route !== "pos") state.route = can("pos") ? "pos" : "admin";
+  }
+  if (!["pos","admin"].includes(state.route)) state.route = "pos";
+  if (!can(state.adminModule)) state.adminModule = "dashboard";
+
+  app.innerHTML = `
+    <div class="app-shell client-shell">
+      <main class="main">
+        <header class="topbar">
+          <div class="brand top-brand">
+            <div class="logo">${tenant.logo?`<img alt="" src="${tenant.logo}">`:`${tenant.name.slice(0,2).toUpperCase()}`}</div>
+            <div>
+              <strong>${tenant.name}</strong>
+              <span class="muted" style="font-size:12px">${state.role} · ${state.route==="pos"?"POS Counter":"Back Office"}</span>
+            </div>
+          </div>
+          <div class="top-actions">
+            ${state.route==="admin"?`<select class="tenant-switcher compact-select" data-action="admin-module">${ADMIN_MODULES.filter(([k])=>can(k)).map(([k,,l])=>`<option value="${k}" ${k===state.adminModule?"selected":""}>${l}</option>`).join("")}</select>`:""}
+            <span class="chip"><i class="dot ${state.online?(state.syncing?"syncing":""):"offline"}"></i>${state.online?(state.syncing?"Syncing":"Online"):"Offline"}</span>
+            ${can("pos") ?`<button class="${state.route==="pos"?"primary-button":"secondary-button"}" data-route="pos">POS</button>`:""}
+            ${can("dashboard")||can("inventory")?`<button class="${state.route==="admin"?"primary-button":"secondary-button"}" data-route="admin">Admin</button>`:""}
+            ${state.installPrompt?`<button class="icon-button" data-action="install">Install</button>`:""}
+            <button class="icon-button" data-action="theme">${state.theme==="dark"?"Light":"Dark"}</button>
+          </div>
+        </header>
+        <section class="content">${pageContent()}</section>
+      </main>
+    </div>
+    ${modal()}
+  `;
+  if (focusInfo) {
+    const n = document.querySelector(`[data-filter="${focusInfo.filter}"]`);
+    n?.focus(); n?.setSelectionRange?.(focusInfo.start,focusInfo.end);
+  }
+}
+
+function pageContent() {
+  if (state.route === "pos") return pos();
+  const pages = {
+    dashboard,
+    repairs,
+    inventory,
+    reports,
+    employees,
+    settings,
+  };
+  if (!can(state.adminModule)) state.adminModule = "dashboard";
+  return adminShell((pages[state.adminModule] || dashboard)());
+}
+
+function adminShell(content) {
+  const tenant = currentTenant();
+  const modLabel = ADMIN_MODULES.find(([k]) => k === state.adminModule)?.[2] || "";
+  return `
+    <div class="admin-header">
+      <div>
+        <h1>${modLabel}</h1>
+        <p class="muted">${tenant.name}</p>
+      </div>
+    </div>
+    ${content}
+  `;
+}
+
+/* ── UI helpers ─────────────────────────────────────────────────── */
+const tit = (h,sub,action) => `<div class="page-title"><div><h1>${h}</h1><p class="muted">${sub}</p></div><div>${action}</div></div>`;
+const tlb = (ph,fkey,right)  => `<div class="toolbar"><div class="toolbar-left"><input class="search" data-filter="${fkey}" value="${state.filter}" placeholder="${ph}"></div><div class="toolbar-right">${right}</div></div>`;
+const tbl = (cap,heads,rows) => `<h2>${cap}</h2><div class="table-wrap"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+const fld = (label,name,val="",type="text") => `<label class="field"><span>${label}</span><input name="${name}" type="${type}" value="${String(val).replaceAll('"','&quot;')}"></label>`;
+const statusBadge = s => { const bad=["Suspended","Cancelled"],good=["Active","Delivered","Ready for Pickup","Received"]; return `<span class="badge ${bad.includes(s)?"bad":good.includes(s)?"good":"warn"}">${s}</span>`; };
+const stockBadge  = p => `<span class="badge ${p.qty<=p.min?"bad":p.qty<p.min*2?"warn":"good"}">${p.qty<=p.min?"Low Stock":"In Stock"}</span>`;
+const productName = p => `<div style="display:flex;align-items:center;gap:10px"><span class="product-img">${p.image?`<img alt="" src="${p.image}">`:`${p.name.slice(0,1)}`}</span><span><strong>${p.name}</strong><br><small class="muted">${p.brand}</small></span></div>`;
+const modalActions = () => `<div class="modal-actions"><button type="button" class="secondary-button" data-close>Cancel</button><button class="primary-button">Save</button></div>`;
+
+/* ═══════════════════════════════════════════════════════════════════
+   SETTINGS PAGE  — accessible from Admin nav (Business Owner / Manager)
+═══════════════════════════════════════════════════════════════════ */
+function settings() {
+  return `
+    ${tit("Business Settings","White-label branding, contact info, tax, currency, and receipt configuration.","")}
+    <div class="settings-tabs">
+      <button class="settings-tab ${state.settingsTab==="branding"?"active":""}" data-settings-tab="branding">Branding & Colors</button>
+      <button class="settings-tab ${state.settingsTab==="contact"?"active":""}" data-settings-tab="contact">Contact & Business</button>
+      <button class="settings-tab ${state.settingsTab==="receipt"?"active":""}" data-settings-tab="receipt">Receipt & Tax</button>
+<button class="settings-tab ${state.settingsTab==="components"?"active":""}" data-settings-tab="components">Repair Components</button>
+    </div>
+    ${settingsTabContent()}
+  `;
+}
+
+function settingsTabContent() {
+  const t = currentTenant();
+  if (state.settingsTab==="branding") return `
+    <form class="card form-grid" data-form="settings">
+      ${fld("Business Name","name",t.name)}
+      ${fld("Business Description","businessDescription",t.businessDescription||"")}
+      ${fld("Primary Color","primaryColor",t.primaryColor,"color")}
+      ${fld("Secondary Color","secondaryColor",t.secondaryColor,"color")}
+      <label class="field"><span>Logo Upload</span><input name="logo" type="file" accept="image/*"></label>
+      <div class="field"><span>Current Palette</span><div class="swatches"><span class="swatch" style="background:${t.primaryColor}"></span><span class="swatch" style="background:${t.secondaryColor}"></span></div></div>
+      <div class="modal-actions" style="grid-column:1/-1"><button class="primary-button">Save Branding</button></div>
+    </form>`;
+  if (state.settingsTab==="contact") return `
+    <form class="card form-grid" data-form="settings">
+      ${fld("Business Name","name",t.name)}
+      ${fld("Address","address",t.address)}
+      ${fld("Phone","phone",t.phone)}
+      ${fld("WhatsApp","whatsapp",t.whatsapp)}
+      ${fld("Email","email",t.email)}
+      <div class="modal-actions" style="grid-column:1/-1"><button class="primary-button">Save Contact Info</button></div>
+    </form>`;
+  if (state.settingsTab==="receipt") return `
+    <form class="card form-grid" data-form="settings">
+      ${fld("Currency Symbol","currency",t.currency)}
+      ${fld("Tax Rate %","taxRate",t.taxRate,"number")}
+      <label class="field" style="grid-column:1/-1"><span>Receipt Footer</span><textarea name="receiptFooter">${t.receiptFooter}</textarea></label>
+      <div class="modal-actions" style="grid-column:1/-1"><button class="primary-button">Save Receipt Settings</button></div>
+    </form>`;
+    if (state.settingsTab === "components") {
+  const comps = CFG.quick_components || [];
+  return `
+    <div class="card" style="display:grid;gap:14px">
+      <div>
+        <h2>Quick-Tap Components</h2>
+        <p class="muted" style="font-size:13px">
+          These appear as buttons when creating a repair ticket.
+        </p>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px" id="comp-list">
+        ${comps.map((c, i) => `
+          <div style="display:flex;align-items:center;gap:6px;
+                      background:var(--surface-2);border:1px solid var(--border);
+                      border-radius:8px;padding:6px 10px">
+            <span style="font-size:13px">${c}</span>
+            <button type="button" data-remove-quick="${i}"
+              style="color:var(--danger);background:none;border:none;
+                     font-size:16px;line-height:1;padding:0 2px;cursor:pointer">×</button>
+          </div>`).join("")}
+      </div>
+      <div style="display:flex;gap:8px">
+        <input id="new-comp-input" class="search" placeholder="New component name"
+          style="flex:1">
+        <button class="primary-button" data-action="add-quick-comp">Add</button>
+      </div>
+      <button class="primary-button" data-action="save-quick-comps">
+        Save Components List
+      </button>
+    </div>`;
+}
+  return "";
+}
+
+/* ── Branding modal (quick access from topbar — removed, now in settings page only) ── */
+// Settings are now ONLY in the Admin → Business Settings page.
+// The old floating "Branding" button in the topbar is gone for cleanliness.
+
+/* ═══════════════════════════════════════════════════════════════════
+   POS PAGE
+═══════════════════════════════════════════════════════════════════ */
+function pos() {
+  const tenant   = currentTenant();
+  const subtotal = state.cart.reduce((s, i) => s + i.soldPrice * i.qty, 0);
+  const disc     = state.cart.reduce((s, i) => s + (i.originalPrice - i.soldPrice) * i.qty, 0);
+  const tax      = subtotal * (tenant.taxRate / 100);
+
+  return `
+    <div class="page-title">
+      <div>
+        <h1>Point of Sale</h1>
+        <p class="muted">Counter · ${tenant.name}
+          ${SESSION.employee ? `· <strong>${SESSION.employee.name}</strong>` : ""}
+        </p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="secondary-button" data-action="shift-stats">📋 Shift Stats</button>
+        ${tenant.repairModuleEnabled ? `
+          <button class="primary-button" data-modal="repair">+ New Ticket</button>
+          <button class="secondary-button" data-action="add-ticket-to-cart">Collect Repair</button>
+        ` : ""}
+        <button class="secondary-button" data-action="open-return">↩ Return</button>
+        <button class="secondary-button" data-action="open-udhar">₨ Credits</button>
+      </div>
+    </div>
+
+    <div class="grid pos-layout">
+      <!-- Left: Recent tickets as quick-add if repair module on -->
+      <div class="grid" style="align-content:start;gap:12px">
+        ${tenant.repairModuleEnabled ? `
+          <div class="card">
+            <h2 style="margin-bottom:12px">Open Repair Tickets</h2>
+            ${(state.data.tickets || [])
+              .filter(t => !["Delivered","Declined"].includes(t.status))
+              .slice(0, 8)
+              .map(t => `
+                <div class="list-row" style="margin-bottom:6px">
+                  <div>
+                    <strong>${t.ticket_number}</strong>
+                    <span class="badge warn" style="margin-left:6px">${t.status}</span><br>
+                    <small class="muted">${t.customer_name} · ${t.device_brand} ${t.device_model}</small>
+                  </div>
+                  <button class="primary-button" style="font-size:12px;padding:6px 10px"
+                    data-quick-collect="${t.id}">Collect</button>
+                </div>`).join("") ||
+              `<div class="empty">No open tickets.</div>`}
+          </div>
+        ` : ""}
+
+        ${CFG.inventory_module_enabled ? `
+          <div class="card">
+            <h2 style="margin-bottom:12px">Inventory Items</h2>
+            <div style="margin-bottom:12px">
+              <input class="search" placeholder="Search inventory..." data-filter="pos-inventory" value="${state.filter}">
+            </div>
+            <div style="display:grid;gap:8px;max-height:300px;overflow-y:auto">
+              ${(state.data.inventory || [])
+                .filter(p => p.name.toLowerCase().includes(state.filter.toLowerCase()) || (p.sku && p.sku.toLowerCase().includes(state.filter.toLowerCase())))
+                .map(p => `
+                  <div class="list-row" style="padding:8px 0">
+                    <div>
+                      <strong>${p.name}</strong><br>
+                      <small class="muted">${p.sku ? p.sku + ' · ' : ''}${money(p.price, tenant.currency)} · ${p.qty} in stock</small>
+                    </div>
+                    <button class="primary-button" style="font-size:12px;padding:6px 10px"
+                      data-add-cart="${p.id}">+ Add</button>
+                  </div>`).join("") || `<div class="empty">No matching products found.</div>`}
+            </div>
+          </div>
+        ` : ""}
+
+        ${!tenant.repairModuleEnabled && !CFG.inventory_module_enabled ? `
+          <div class="card">
+            <h2>Quick Sale</h2>
+            <p class="muted" style="font-size:13px">
+              Add items to cart using the cart panel.
+              Inventory module can be enabled from Platform Admin.
+            </p>
+          </div>
+        ` : ""}
+      </div>
+
+      <!-- Right: Cart -->
+      <aside class="card cart">
+        <h2>Cart</h2>
+        ${state.cart.length ? state.cart.map(item => `
+          <div class="cart-line">
+            <div>
+              <strong>${item.name}</strong><br>
+              <small class="muted">${money(item.soldPrice, tenant.currency)} each
+                ${item.reason ? " · " + item.reason : ""}
+              </small>
+            </div>
+            <div class="qty-controls">
+              <button data-qty="${item.productId}" data-delta="-1">−</button>
+              <strong>${item.qty}</strong>
+              <button data-qty="${item.productId}" data-delta="1">+</button>
+            </div>
+            <button class="secondary-button"
+              data-modal="override" data-id="${item.productId}">Price</button>
+          </div>`).join("") :
+          `<div class="empty">No items in cart.</div>`}
+
+        <div class="totals">
+          <div class="total-row">
+            <span>Subtotal</span>
+            <strong>${money(subtotal, tenant.currency)}</strong>
+          </div>
+          ${disc > 0 ? `
+          <div class="total-row">
+            <span>Discounts</span>
+            <strong style="color:var(--success)">− ${money(disc, tenant.currency)}</strong>
+          </div>` : ""}
+          ${tax > 0 ? `
+          <div class="total-row">
+            <span>Tax ${tenant.taxRate}%</span>
+            <strong>${money(tax, tenant.currency)}</strong>
+          </div>` : ""}
+          <div class="total-row grand">
+            <span>Total</span>
+            <strong>${money(subtotal + tax, tenant.currency)}</strong>
+          </div>
+        </div>
+
+        <select class="tenant-switcher" data-action="payment">
+          <option ${state.checkoutPayment==="Cash"?"selected":""}>Cash</option>
+          <option ${state.checkoutPayment==="Raast"?"selected":""}>Raast</option>
+          <option ${state.checkoutPayment==="JazzCash"?"selected":""}>JazzCash</option>
+          <option ${state.checkoutPayment==="EasyPaisa"?"selected":""}>EasyPaisa</option>
+          <option ${state.checkoutPayment==="Bank Transfer"?"selected":""}>Bank Transfer</option>
+          <option ${state.checkoutPayment==="Udhar (Credit)"?"selected":""}>Udhar (Credit)</option>
+        </select>
+
+        ${state.checkoutPayment === "Udhar (Credit)" ? `
+          <div style="display:grid;gap:8px">
+            <input class="search" placeholder="Customer name *"
+              data-udhar="name" value="${state.udharName || ""}">
+            <input class="search" placeholder="Customer phone *"
+              data-udhar="phone" value="${state.udharPhone || ""}">
+          </div>` : ""}
+
+        <button class="primary-button" data-action="checkout"
+          ${state.cart.length ? "" : "disabled"}>
+          Checkout & Receipt
+        </button>
+      </aside>
+    </div>`;
+}
+
+/* ── Shift stats HTML (print-safe) ─────────────────────────────── */
+function buildShiftStats() {
+  const tenant    = currentTenant();
+  const todayStr  = new Date().toISOString().slice(0, 10);
+  const empName   = SESSION.employee?.name || "";
+  const allSales  = state.data.sales || [];
+  const allTickets= state.data.tickets || [];
+
+  const shiftSales = allSales.filter(s =>
+    (s.created_at || "").slice(0, 10) === todayStr &&
+    (!empName || s.employee_name === empName)
+  );
+
+  const itemsSold  = shiftSales.reduce((s, sale) =>
+    s + (sale.items_sold || []).reduce((x, i) => x + (i.qty || 1), 0), 0);
+  const cashEarned = shiftSales.reduce((s, sale) => s + Number(sale.total_bill || 0), 0);
+  const cashOnly   = shiftSales
+    .filter(s => s.payment_method === "Cash")
+    .reduce((s, sale) => s + Number(sale.total_bill || 0), 0);
+  const discounts  = shiftSales.reduce((s, sale) => s + Number(sale.discount || 0), 0);
+  const custCount  = new Set(shiftSales.map(s => s.customer_name).filter(Boolean)).size;
+
+  const shiftTkts  = allTickets.filter(t =>
+    (t.created_at || "").slice(0, 10) === todayStr &&
+    (!empName || t.created_by === empName)
+  );
+  const pendingAll = allTickets.filter(t => !["Delivered","Declined"].includes(t.status));
+  const processed  = shiftTkts.filter(t => t.status === "Delivered");
+  const stillPend  = shiftTkts.filter(t => !["Delivered","Declined"].includes(t.status));
+
+  return `
+    <div class="shift-print">
+      <center>
+        <strong style="font-size:15px">${tenant.name}</strong><br>
+        Shift Summary — ${todayStr}<br>
+        ${empName || "All Staff"}
+      </center>
+      <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
+      <div class="section-head">Sales</div>
+      <div class="stat-row"><span class="stat-label">Products sold</span><span class="stat-val">${itemsSold}</span></div>
+      <div class="stat-row"><span class="stat-label">Total revenue</span><span class="stat-val">${money(cashEarned, tenant.currency)}</span></div>
+      <div class="stat-row"><span class="stat-label">Cash collected</span><span class="stat-val">${money(cashOnly, tenant.currency)}</span></div>
+      <div class="stat-row"><span class="stat-label">Discounts given</span><span class="stat-val">${money(discounts, tenant.currency)}</span></div>
+      <div class="stat-row"><span class="stat-label">Customers served</span><span class="stat-val">${custCount}</span></div>
+      ${tenant.repairModuleEnabled ? `
+        <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
+        <div class="section-head">Repair Tickets</div>
+        <div class="stat-row"><span class="stat-label">Created this shift</span><span class="stat-val">${shiftTkts.length}</span></div>
+        <div class="stat-row"><span class="stat-label">Delivered this shift</span><span class="stat-val">${processed.length}</span></div>
+        <div class="stat-row"><span class="stat-label">Pending from this shift</span><span class="stat-val">${stillPend.length}</span></div>
+        <div class="stat-row"><span class="stat-label">All pending (shop-wide)</span><span class="stat-val">${pendingAll.length}</span></div>
+      ` : ""}
+      <hr style="border:none;border-top:1px dashed #bbb;margin:8px 0">
+      <center style="color:#888;font-size:11px">Printed ${new Date().toLocaleString()}</center>
+    </div>`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   ADMIN PAGES
+═══════════════════════════════════════════════════════════════════ */
+function dashboard() {
+  const tenant  = currentTenant();
+  const sales   = scoped("sales");
+  const reps    = scoped("repairs");
+  const prods   = scoped("products");
+  const todayS  = sales.filter(s=>s.date.slice(0,10)==="2026-06-09");
+  const total   = sales.reduce((s,x)=>s+x.total,0);
+  const profit  = sales.reduce((s,x)=>s+x.profit,0);
+  const low     = prods.filter(p=>p.qty<=p.min);
+  const kpis    = [["Today's Sales",todayS.reduce((s,x)=>s+x.total,0),"+12.4%"],["Weekly Sales",sales.slice(0,7).reduce((s,x)=>s+x.total,0),"+8.1%"],["Monthly Sales",total,"+18.6%"],["Quarterly Sales",total*2.9,"+22.0%"],["Total Revenue",total,"+15.3%"],["Total Profit",profit,"+9.8%"]];
+  return `
+    ${tit("Dashboard","Analytics, offline health, and operating highlights.",`<button class="primary-button" data-action="new-sale">New Sale</button>`)}
+    <div class="grid kpi-grid">${kpis.map(([l,v,tr])=>`<div class="card kpi"><span class="label">${l}</span><span class="value">${money(v,tenant.currency)}</span><span class="trend">${tr} vs prior</span></div>`).join("")}</div>
+    <div class="grid two-col">
+      <div class="card"><h2>Revenue Trends</h2><div class="chart-bars">${[44,62,51,78,70,88,95].map((h,i)=>`<div class="bar" style="height:${h}%"><span>${["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][i]}</span></div>`).join("")}</div></div>
+      <div class="card"><h2>Operational Alerts</h2><div class="list">
+        <div class="list-row"><span>Pending Repairs</span><strong>${reps.filter(r=>!["Delivered","Cancelled"].includes(r.status)).length}</strong></div>
+        <div class="list-row"><span>Low Stock Alerts</span><strong>${low.length}</strong></div>
+        <div class="list-row"><span>Sync Conflicts</span><strong>${state.data.conflicts.length}</strong></div>
+        <div class="list-row"><span>Best Seller</span><strong>${prods[2]?.name||"USB-C Fast Charger"}</strong></div>
+      </div></div>
+    </div>
+    <div class="grid two-col">
+      <div class="card">${tbl("Recent Transactions",["Receipt","Customer","Payment","Total"],sales.slice(0,6).map(s=>[s.receiptNo,s.customer,s.payment,money(s.total,tenant.currency)]))}</div>
+      <div class="card"><h2>Best Selling Products</h2><div class="list">${prods.slice(0,5).map((p,i)=>`<div class="list-row"><span>${p.name}<br><small class="muted">${p.category}</small></span><strong>${Math.max(8,38-i*5)} sold</strong></div>`).join("")}</div></div>
+    </div>`;
+}
+
+function inventory() {
+  if (!CFG.inventory_module_enabled) {
+    return `<div class="empty" style="min-height:300px">
+      Inventory module is disabled for this account.<br>
+      <span style="font-size:13px">Contact your platform admin to enable it.</span>
+    </div>`;
+  }
+  const items = (state.data.inventory || [])
+    .filter(p => (`${p.name} ${p.sku} ${p.category}`)
+      .toLowerCase().includes(state.filter.toLowerCase()));
+  return `
+    ${tit("Inventory", "Products, stock levels, and pricing.",
+      `<button class="primary-button" data-modal="inv-add">+ Add Item</button>`)}
+    ${tlb("Search products, SKU…", "inv", "")}
+    <div class="card">
+      ${items.length ? `
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Name</th><th>SKU</th><th>Category</th>
+              <th>Price</th><th>Cost</th><th>Stock</th><th>Status</th><th></th>
+            </tr></thead>
+            <tbody>
+              ${items.map(p => `<tr>
+                <td><strong>${p.name}</strong></td>
+                <td>${p.sku || "—"}</td>
+                <td>${p.category}</td>
+                <td>${money(p.price, CFG.currency)}</td>
+                <td>${money(p.cost, CFG.currency)}</td>
+                <td>${p.qty}</td>
+                <td><span class="badge ${p.qty <= p.min_qty ? "bad" : "good"}">
+                  ${p.qty <= p.min_qty ? "Low Stock" : "In Stock"}
+                </span></td>
+                <td>
+                  <button class="secondary-button"
+                    data-inv-edit="${p.id}">Edit</button>
+                  <button class="danger-button"
+                    data-inv-delete="${p.id}">Delete</button>
+                </td>
+              </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>` :
+        `<div class="empty">No items yet. Add your first product.</div>`}
+    </div>`;
+}
+
+function purchases() {
+  const rows = scoped("products").slice(0,7).map((p,i)=>[`PO-${3300+i}`,["TechSource Wholesale","Mobile Parts Hub","Retail Supply Co."][i%3],p.name,`${12+i*3} received`,i%4?"Received":"Damaged review"]);
+  return `
+    ${tit("Purchases","Supplier management, purchase orders, receiving, and damaged inventory.",`<button class="primary-button" data-modal="purchase">New Purchase Order</button>`)}
+    <div class="grid three-col">${["Open Purchase Orders","Damaged Units","Returned Items"].map((x,i)=>`<div class="card kpi"><span class="label">${x}</span><span class="value">${[8,3,11][i]}</span></div>`).join("")}</div>
+    <div class="card">${tbl("Recent Stock Intake",["PO","Supplier","Item","Quantity","Status"],rows)}</div>`;
+}
+
+function customers() {
+  const rows = scoped("customers").filter(c=>(`${c.name} ${c.phone} ${c.email}`).toLowerCase().includes(state.filter.toLowerCase()));
+  return `
+    ${tit("Customers","Customer profiles, loyalty points, purchase and repair history.",`<button class="primary-button" data-modal="customer">Add Customer</button>`)}
+    ${tlb("Search customers","customer","")}
+    <div class="card">${tbl("Customer Directory",["Name","Phone","Email","Loyalty","Notes"],rows.map(c=>[c.name,c.phone,c.email,`${c.loyalty} pts`,c.notes]))}</div>`;
+}
+
+function repairs() {
+  const rows = scoped("repairs").filter(r=>(`${r.ticket} ${r.customer} ${r.model} ${r.status}`).toLowerCase().includes(state.filter.toLowerCase()));
+  return `
+    ${tit("Repair Tickets","Device repair workflow, technician assignment, status, warranty, and timeline.",`<button class="primary-button" data-modal="repair">New Ticket</button>`)}
+    ${tlb("Search tickets, customer, device, status","repair","")}
+    <div class="grid two-col">
+      <div class="card">${tbl("Repair Queue",["Ticket","Customer","Device","Technician","ETA","Status",""],rows.map(r=>[r.ticket,r.customer,`${r.brand} ${r.model}`,r.technician,r.eta,statusBadge(r.status),`<button class="secondary-button" data-modal="repairView" data-id="${r.id}">View</button>`]))}</div>
+      <div class="card"><h2>Status Mix</h2><div class="list">${["Received","Diagnosing","Waiting for Parts","In Progress","Ready for Pickup","Delivered"].map(s=>`<div class="list-row"><span>${s}</span><strong>${rows.filter(r=>r.status===s).length}</strong></div>`).join("")}</div></div>
+    </div>`;
+}
+
+function reports() {
+  const tenant = currentTenant();
+  const sales  = scoped("sales");
+  const disc   = sales.reduce((s,x)=>s+x.items.reduce((a,i)=>a+i.discount*i.qty,0),0);
+  return `
+    ${tit("Reports","Daily, weekly, monthly analytics with discount tracking.","")}
+    <div class="grid kpi-grid">${[["Revenue",sales.reduce((s,x)=>s+x.total,0)],["Profit",sales.reduce((s,x)=>s+x.profit,0)],["Discounts",disc],["Transactions",sales.length],["Avg Order",sales.reduce((s,x)=>s+x.total,0)/sales.length],["Yearly Run Rate",sales.reduce((s,x)=>s+x.total,0)*12]].map(([l,v])=>`<div class="card kpi"><span class="label">${l}</span><span class="value">${typeof v==="number"&&l!=="Transactions"?money(v,tenant.currency):v}</span></div>`).join("")}</div>
+    <div class="grid two-col">
+      <div class="card"><h2>Monthly Sales</h2><div class="chart-bars">${[52,57,63,68,75,82,92].map((h,i)=>`<div class="bar" style="height:${h}%"><span>${["Jan","Feb","Mar","Apr","May","Jun","Jul"][i]}</span></div>`).join("")}</div></div>
+      <div class="card">${tbl("Product Performance",["Product","Revenue","Profit","Discounts"],scoped("products").slice(0,6).map((p,i)=>[p.name,money(p.price*(18-i),tenant.currency),money((p.price-p.cost)*(18-i),tenant.currency),money(i%2?12:0,tenant.currency)]))}</div>
+    </div>`;
+}
+
+function employees() {
+  return `
+    ${tit("Employees","Role-based access, status controls, and permission management.",`<button class="primary-button" data-modal="employee">Add Employee</button>`)}
+    <div class="card">${tbl("Team",["Name","Phone","Email","Role","Status"],scoped("employees").map(e=>[e.name,e.phone,e.email,e.role,`<span class="badge ${e.status==="Active"?"good":"bad"}">${e.status}</span>`]))}</div>`;
+}
+
+function subscriptions() {
+  const tenant = currentTenant();
+  return `
+    ${tit("Subscriptions","Billing and plan overview.","")}
+    <div class="grid plans">${["Basic","Standard","Premium"].map((plan,i)=>`<div class="card plan"><h2>${plan}</h2><strong>${money([29,79,149][i],tenant.currency)}/mo</strong><p class="muted">${["Limited employees and products","Growing shops with reporting","Unlimited usage and white-label"][i]}</p><span class="badge ${tenant.plan===plan?"good":""}">${tenant.plan===plan?"Current Plan":"Available"}</span></div>`).join("")}</div>`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   MODALS
+═══════════════════════════════════════════════════════════════════ */
+function modal() {
+  if (!state.modal) return "";
+  const { type, id } = state.modal;
+  const cartItem = state.cart.find(i => i.productId === id);
+  const tenant   = currentTenant();
+
+  // Ticket lookup for checkout modal
+  const ticket = (state.data.tickets || []).find(t => String(t.id) === String(id));
+
+  const forms = {
+
+    // ── Repair ticket creation ──────────────────────────────────────
+    repair: (() => {
+      const comps = CFG.quick_components || [];
+      const tags  = ["Repaired","Replaced","New","Cleaned","Checked"];
+      const sel   = state.modal?.selectedComponents || [];
+      return `
+        <form class="modal" data-form="repair" style="max-width:680px">
+          <h2>New Repair Ticket</h2>
+          <div class="form-grid">
+            ${fld("Customer Name","customerName")}
+            ${fld("Customer Phone","customerPhone","","tel")}
+            ${fld("Device Brand","deviceBrand")}
+            ${fld("Device Model","deviceModel")}
+            ${fld("IMEI / Serial","imei")}
+            ${fld("Estimated Quote","estimatedQuote","0","number")}
+            ${fld("Advance Received","advance","0","number")}
+            <label class="field"><span>Advance Method</span>
+              <select name="advanceMethod">
+                <option value="">None</option>
+                <option>Cash</option><option>Raast</option>
+                <option>JazzCash</option><option>EasyPaisa</option>
+                <option>Bank Transfer</option>
+              </select>
+            </label>
+            <label class="field" style="grid-column:1/-1">
+              <span>Technician Note</span>
+              <textarea name="technicianNote" style="min-height:56px"></textarea>
+            </label>
+          </div>
+          <p class="muted" style="font-size:13px;margin:8px 0 6px">Tap to add issues:</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+            ${comps.map(c => {
+              const active = sel.find(s => s.name === c);
+              return `<button type="button"
+                class="${active ? "primary-button" : "secondary-button"}"
+                style="font-size:13px;padding:6px 14px"
+                data-comp="${c}">${c}${active ? " ✓" : ""}</button>`;
+            }).join("")}
+          </div>
+          ${sel.length ? `<div style="display:grid;gap:6px;margin-bottom:10px">
+            ${sel.map((s, i) => `
+              <div style="display:flex;align-items:center;gap:8px;padding:8px;
+                          background:var(--surface-2);border-radius:8px">
+                <strong style="flex:1">${s.name}</strong>
+                <select data-comp-tag="${i}"
+                  style="border:1px solid var(--border);border-radius:6px;
+                         padding:5px 8px;background:var(--surface);color:var(--text)">
+                  ${tags.map(t => `<option ${t === s.tag ? "selected" : ""}>${t}</option>`).join("")}
+                </select>
+                <button type="button" data-remove-comp="${i}"
+                  style="color:var(--danger);background:none;border:none;
+                         font-size:20px;line-height:1;padding:0 4px">×</button>
+              </div>`).join("")}
+          </div>` : ""}
+          ${modalActions()}
+        </form>`;
+    })(),
+
+    // ── Ticket checkout — fill prices + add components ──────────────
+    ticketCheckout: (() => {
+      if (!ticket) return `<div class="modal"><p class="muted">Ticket not found.</p>
+        <div class="modal-actions"><button class="secondary-button" data-close>Close</button></div></div>`;
+      const comps   = ticket.components_noted || [];
+      const advance = Number(ticket.advance_payment || 0);
+      return `
+        <div class="modal" style="max-width:640px">
+          <h2>Checkout — ${ticket.ticket_number}</h2>
+          <p class="muted">${ticket.customer_name} · ${ticket.device_brand} ${ticket.device_model}</p>
+          ${advance > 0 ? `
+            <div style="background:color-mix(in srgb,var(--warning) 12%,var(--surface));
+                        border:1px solid color-mix(in srgb,var(--warning) 30%,var(--border));
+                        border-radius:8px;padding:10px 14px;font-size:13px;margin-bottom:8px">
+              Advance paid: ${money(advance, tenant.currency)}
+              (${ticket.advance_method}) — deducted from total.
+            </div>` : ""}
+          <div style="display:grid;gap:6px;margin-bottom:10px" id="tc-list">
+            ${comps.map((c, i) => `
+              <div style="display:flex;align-items:center;gap:8px;padding:9px;
+                          background:var(--surface-2);border-radius:8px">
+                <span style="flex:1">
+                  <strong>${c.name}</strong>
+                  <span class="badge warn" style="margin-left:6px">${c.condition || ""}</span>
+                </span>
+                <input type="number" placeholder="Price" value="${c.price || ""}"
+                  data-tc-price="${i}" min="0"
+                  style="width:110px;border:1px solid var(--border);border-radius:6px;
+                         padding:7px 9px;background:var(--surface);color:var(--text)">
+                <button type="button" data-tc-remove="${i}"
+                  style="color:var(--danger);background:none;border:none;
+                         font-size:20px;line-height:1;padding:0 4px">×</button>
+              </div>`).join("")}
+          </div>
+          <button type="button" class="secondary-button" data-tc-add
+            style="font-size:13px;margin-bottom:12px">+ Add Component</button>
+          <div style="border-top:1px solid var(--border);padding-top:10px;
+                      display:flex;align-items:center;gap:10px">
+            <label style="flex:1;font-size:14px">Labour / Technician Cost</label>
+            <input type="number" id="tc-labour" value="${state.cartLabour || 0}" min="0"
+              style="width:120px;border:1px solid var(--border);border-radius:6px;
+                     padding:7px 9px;background:var(--surface);color:var(--text)">
+          </div>
+          ${advance > 0 ? `
+            <div style="display:flex;justify-content:space-between;
+                        padding-top:8px;color:var(--success)">
+              <span>Advance Deduction</span>
+              <strong>− ${money(advance, tenant.currency)}</strong>
+            </div>` : ""}
+          <div style="display:flex;justify-content:space-between;padding-top:8px;
+                      font-size:20px;font-weight:800">
+            <span>Total Payable</span>
+            <strong id="tc-total">${money(0, tenant.currency)}</strong>
+          </div>
+          <div class="modal-actions" style="margin-top:12px">
+            <button class="secondary-button" data-close>Cancel</button>
+            <button class="danger-button" data-tc-decline>Declined by Customer</button>
+            <button class="primary-button" data-tc-confirm>Add to Cart</button>
+          </div>
+        </div>
+        <script>
+          (function(){
+            function recalc(){
+              const prices = [...document.querySelectorAll('[data-tc-price]')]
+                .map(i => Number(i.value) || 0);
+              const labour  = Number(document.getElementById('tc-labour')?.value || 0);
+              const advance = ${advance};
+              const total   = prices.reduce((s,p) => s+p, 0) + labour - advance;
+              const el      = document.getElementById('tc-total');
+              if (el) el.textContent = 'Rs. ' + Math.max(0, total).toLocaleString();
+            }
+            document.addEventListener('input', e => {
+              if (e.target.dataset.tcPrice !== undefined ||
+                  e.target.id === 'tc-labour') recalc();
+            });
+            recalc();
+          })();
+        <\/script>`;
+    })(),
+
+    // ── Price override ──────────────────────────────────────────────
+    override: `
+      <form class="modal" data-form="override">
+        <h2>Price Override</h2>
+        <p class="muted">Original: ${money(cartItem?.originalPrice || 0, tenant.currency)}</p>
+        ${fld("Sold Price","soldPrice", cartItem?.soldPrice || 0, "number")}
+        <label class="field"><span>Reason for Discount</span>
+          <textarea name="reason">${cartItem?.reason || ""}</textarea>
+        </label>
+        ${modalActions()}
+      </form>`,
+
+    // ── Udhar customer info ─────────────────────────────────────────
+    udharInfo: `
+      <form class="modal" data-form="udharInfo" style="max-width:420px">
+        <h2>Credit Sale — Customer Details</h2>
+        <p class="muted">Enter customer info before completing the sale.</p>
+        <div class="form-grid">
+          ${fld("Customer Name","udharName")}
+          ${fld("Customer Phone","udharPhone","","tel")}
+        </div>
+        ${modalActions()}
+      </form>`,
+
+    // ── Outstanding credits (Udhar list) ────────────────────────────
+    udharList: (() => {
+      const outstanding = (state.data.udhar || [])
+        .filter(u => u.status !== "Settled");
+      return `
+        <div class="modal" style="max-width:640px">
+          <h2>Outstanding Credits</h2>
+          ${outstanding.length === 0
+            ? `<div class="empty">No outstanding credits.</div>`
+            : `<div style="display:grid;gap:10px">
+              ${outstanding.map(u => `
+                <div style="padding:12px;background:var(--surface-2);
+                            border-radius:8px;display:grid;gap:8px">
+                  <div style="display:flex;justify-content:space-between;
+                              align-items:flex-start">
+                    <div>
+                      <strong>${u.customer_name}</strong> · ${u.customer_phone}<br>
+                      <small class="muted">INV-${u.sale_id} ·
+                        ${new Date(u.created_at).toLocaleDateString()}</small>
+                    </div>
+                    <span class="badge ${u.status === "Settled" ? "good" : "bad"}">
+                      ${u.status}
+                    </span>
+                  </div>
+                  <div style="display:flex;justify-content:space-between">
+                    <span>Balance: <strong>${money(u.balance_due, tenant.currency)}</strong></span>
+                    <span class="muted">Total: ${money(u.total_amount, tenant.currency)}</span>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center">
+                    <input type="number" placeholder="Amount to settle"
+                      data-settle-amount="${u.id}" min="1"
+                      style="flex:1;border:1px solid var(--border);border-radius:6px;
+                             padding:7px 9px;background:var(--surface);color:var(--text)">
+                    <select data-settle-method="${u.id}"
+                      style="border:1px solid var(--border);border-radius:6px;
+                             padding:7px 9px;background:var(--surface);color:var(--text)">
+                      <option>Cash</option><option>Raast</option>
+                      <option>JazzCash</option><option>EasyPaisa</option>
+                      <option>Bank Transfer</option>
+                    </select>
+                    <button class="primary-button" data-settle-id="${u.id}">Settle</button>
+                  </div>
+                </div>`).join("")}
+            </div>`}
+          <div class="modal-actions">
+            <button class="secondary-button" data-close>Close</button>
+          </div>
+        </div>`;
+    })(),
+
+    // ── Return flow ─────────────────────────────────────────────────
+    returnFlow: (() => {
+      const receiptInput = state.modal?.receiptNo || "";
+      const saleId       = receiptInput.replace("INV-","");
+      const sale         = (state.data.sales || [])
+        .find(s => String(s.id) === String(saleId));
+
+      if (!sale) return `
+        <form class="modal" data-form="return-lookup" style="max-width:440px">
+          <h2>Process Return</h2>
+          <p class="muted">Enter the invoice number from the original receipt.</p>
+          ${fld("Invoice No. (e.g. INV-42)","receiptNo", receiptInput)}
+          ${state.modal?.notFound
+            ? `<p style="color:var(--danger);font-size:13px">Invoice not found.</p>`
+            : ""}
+          <div class="modal-actions">
+            <button class="secondary-button" data-close>Cancel</button>
+            <button class="primary-button">Look Up</button>
+          </div>
+        </form>`;
+
+      const items = sale.items_sold || [];
+      return `
+        <form class="modal" data-form="return-confirm" style="max-width:560px">
+          <h2>Return — INV-${sale.id}</h2>
+          <p class="muted">${sale.customer_name || "Walk-in"} ·
+            ${new Date(sale.created_at).toLocaleDateString()}</p>
+          <div style="display:grid;gap:8px;margin:10px 0">
+            ${items.map((item, i) => `
+              <label style="display:flex;align-items:center;gap:10px;padding:10px;
+                            background:var(--surface-2);border-radius:8px">
+                <input type="checkbox" name="ret_${i}" value="${i}" checked>
+                <span style="flex:1">${item.name} × ${item.qty}</span>
+                <strong>${money(item.sold_price * item.qty, tenant.currency)}</strong>
+              </label>`).join("")}
+          </div>
+          <label class="field"><span>Refund Method</span>
+            <select name="refundMethod">
+              <option>Cash</option><option>Raast</option>
+              <option>JazzCash</option><option>EasyPaisa</option>
+              <option>Bank Transfer</option>
+            </select>
+          </label>
+          <label class="field"><span>Notes</span>
+            <textarea name="notes"></textarea>
+          </label>
+          <input type="hidden" name="saleId" value="${sale.id}">
+          <div class="modal-actions">
+            <button class="secondary-button" data-close>Cancel</button>
+            <button class="primary-button">Process Return</button>
+          </div>
+        </form>`;
+    })(),
+
+    // ── Receipt ─────────────────────────────────────────────────────
+    receipt: `
+      <div class="modal">
+        <h2>Receipt</h2>
+        ${receiptPreview(state.modal?.sale)}
+        <div class="modal-actions">
+          <button class="secondary-button" data-close>Close</button>
+          <button class="primary-button" data-action="print-receipt">Print / Save PDF</button>
+        </div>
+      </div>`,
+
+    // ── Shift stats ─────────────────────────────────────────────────
+    shiftStats: `
+      <div class="modal" style="max-width:480px">
+        <h2>Shift Stats</h2>
+        <div class="shift-print-wrap">${buildShiftStats()}</div>
+        <div class="modal-actions">
+          <button class="secondary-button" data-close>Close</button>
+          <button class="primary-button" data-action="print-shift">Print / Save PDF</button>
+        </div>
+      </div>`,
+
+    // ── Employee add/edit ───────────────────────────────────────────
+    employee: `
+      <form class="modal" data-form="employee" style="max-width:440px">
+        <h2>Add Employee</h2>
+        <p class="muted" style="font-size:13px">Admin PIN will be required to save.</p>
+        <div class="form-grid">
+          ${fld("Full Name","name")}
+          ${fld("4-digit PIN","pin_code","","number")}
+          <label class="field"><span>Role</span>
+            <select name="role">
+              <option>Cashier</option>
+              <option>Technician</option>
+              <option>Admin</option>
+            </select>
+          </label>
+        </div>
+        ${modalActions()}
+      </form>`,
+
+    // ── PIN prompt ──────────────────────────────────────────────────
+    pinPrompt: pinPromptHTML(state.modal?.purpose),
+
+"inv-add": `
+      <form class="modal" data-form="inv-add" style="max-width:500px">
+        <h2>Add Inventory Item</h2>
+        <div class="form-grid">
+          ${fld("Name","name")}
+          ${fld("SKU","sku")}
+          ${fld("Category","category","General")}
+          ${fld("Selling Price","price","0","number")}
+          ${fld("Cost Price","cost","0","number")}
+          ${fld("Quantity","qty","0","number")}
+          ${fld("Min Stock Alert","min_qty","0","number")}
+        </div>
+        ${modalActions()}
+      </form>`,
+
+    "inv-edit": (() => {
+      const item = (state.data.inventory || [])
+        .find(p => String(p.id) === String(id));
+      if (!item) return `<div class="modal"><p>Not found.</p>
+        <div class="modal-actions">
+          <button class="secondary-button" data-close>Close</button>
+        </div></div>`;
+      return `
+        <form class="modal" data-form="inv-edit" style="max-width:500px">
+          <h2>Edit Item</h2>
+          <input type="hidden" name="id" value="${item.id}">
+          <div class="form-grid">
+            ${fld("Name","name",item.name)}
+            ${fld("SKU","sku",item.sku)}
+            ${fld("Category","category",item.category)}
+            ${fld("Selling Price","price",item.price,"number")}
+            ${fld("Cost Price","cost",item.cost,"number")}
+            ${fld("Quantity","qty",item.qty,"number")}
+            ${fld("Min Stock Alert","min_qty",item.min_qty,"number")}
+          </div>
+          ${modalActions()}
+        </form>`;
+    })(),
+  };
+
+  return `<div class="modal-backdrop">${forms[type] || ""}</div>`;
+}
+
+// ── Settle Udhar ───────────────────────────────────────────────────
+async function settleUdhar(udharId, amount, method) {
+  const rec = state.data.udhar.find(u => u.id === udharId);
+  if (!rec) return;
+  const history  = rec.payment_history || [];
+  history.push({ date: new Date().toISOString().slice(0,10), paid: amount, method });
+  const newPaid    = Number(rec.amount_paid) + Number(amount);
+  const newBalance = Math.max(0, Number(rec.total_amount) - newPaid);
+  const newStatus  = newBalance <= 0 ? "Settled" : "Partial";
+  const { error } = await sb.from("udhar").update({
+    amount_paid:     newPaid,
+    balance_due:     newBalance,
+    payment_history: history,
+    status:          newStatus,
+    settled_at:      newBalance <= 0 ? new Date().toISOString() : null,
+  }).eq("id", udharId);
+  if (error) { alert("Settle error: " + error.message); return; }
+  await load();
+  state.modal = { type: "udharList" };
+  render();
+}
+
+// ── Process Return ─────────────────────────────────────────────────
+async function processReturn(saleId, returnedItems, refundAmount, method, notes) {
+  const { error } = await sb.from("returns").insert({
+    original_sale_id: saleId,
+    returned_items:   returnedItems,
+    refund_amount:    refundAmount,
+    processed_by:     SESSION.employee?.id || null,
+    notes,
+  });
+  if (error) { alert("Return error: " + error.message); return; }
+  printThermal(buildReturnSlip({
+    saleId, items: returnedItems, refund: refundAmount, method,
+  }));
+  state.modal = null;
+  await load();
+}
+
+
+
+function receiptPreview(sale) {
+  const t = currentTenant();
+  return `<div class="receipt-preview"><center><strong>${t.name}</strong><br>${t.address}<br>${t.phone}</center><hr>
+    Receipt ${sale.receiptNo}<br>Date ${new Date(sale.date).toLocaleString()}<br>Cashier ${sale.cashier}<hr>
+    ${sale.items.map(i=>`${i.name}<br>${i.qty} × ${money(i.soldPrice,t.currency)}${i.discount?` (disc ${money(i.discount,t.currency)})`:""}`)  .join("<br>")}
+    <hr>Tax ${money(sale.tax,t.currency)}<br><strong>Total ${money(sale.total,t.currency)}</strong><br>Payment ${sale.payment}<hr><center>${t.receiptFooter}</center>
+  </div>`;
+}
+
+async function fileToDataUrl(file) {
+  if (!file) return "";
+  return new Promise(res=>{ const r=new FileReader(); r.onload=()=>res(r.result); r.readAsDataURL(file); });
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   CART / CHECKOUT
+═══════════════════════════════════════════════════════════════════ */
+function addToCart(productId) {
+  const pid = Number(productId) || productId;
+  const p   = scoped("products").find(x=>x.id == pid);
+  if (!p) { console.warn("Product not found:", pid); return; }
+  const ex  = state.cart.find(i=>i.productId == pid);
+  if (ex) ex.qty += 1;
+  else state.cart.push({productId: pid, name:p.name,qty:1,originalPrice:p.price,soldPrice:p.price,discount:0,reason:""});
+  render();
+}
+function updateQty(productId,delta) {
+  const pid = Number(productId) || productId;
+  const item = state.cart.find(i=>i.productId == pid);
+  if (!item) return;
+  item.qty += delta;
+  state.cart = state.cart.filter(i=>i.qty>0);
+  render();
+}
+/* ── Checkout ─────────────────────────────────────────────────────── */
+async function checkout() {
+  const hasDiscount = state.cart.some(i => i.discount > 0);
+
+  // Discount PIN gate
+  if (hasDiscount && CFG.discount_pin_required) {
+    openPinPrompt("discount", (pin, emp) => {
+      if (emp) SESSION.employee = emp;
+      doCheckout();
+    });
+    return;
+  }
+  // Login-at-checkout gate
+  if (CFG.strict_login_mode && !SESSION.employee && !SESSION.loginSkipped) {
+    openPinPrompt("checkout", (pin, emp) => {
+      SESSION.employee = emp;
+      doCheckout();
+    });
+    return;
+  }
+  doCheckout();
+}
+
+async function doCheckout() {
+  const isUdhar  = state.checkoutPayment === "Udhar (Credit)";
+  const tenant   = currentTenant();
+  const subtotal = state.cart.reduce((s, i) => s + i.soldPrice * i.qty, 0);
+  const discount = state.cart.reduce((s, i) => s + (i.originalPrice - i.soldPrice) * i.qty, 0);
+  const labour   = state.cartLabour || 0;
+  const tax      = subtotal * (Number(CFG.tax_rate || 0) / 100);
+  const advance  = state.cartAdvance || 0;
+  const total    = subtotal + labour + tax - advance;
+
+  // Require udhar customer info before proceeding
+  if (isUdhar && (!state.udharName?.trim() || !state.udharPhone?.trim())) {
+    state.modal = { type: "udharInfo" };
+    render();
+    return;
+  }
+
+  const { data: saleData, error: saleErr } = await sb.from("sales").insert({
+    ticket_id:      state.cartTicketId || null,
+    customer_name:  state.udharName    || "",
+    items_sold:     state.cart.map(i => ({
+      name:          i.name,
+      qty:           i.qty,
+      original_price:i.originalPrice,
+      sold_price:    i.soldPrice,
+      discount:      i.discount,
+      reason:        i.reason || "",
+    })),
+    labour_cost:    labour,
+    discount:       discount,
+    tax:            tax,
+    total_bill:     Math.max(0, total),
+    payment_method: isUdhar ? "Udhar" : state.checkoutPayment,
+    employee_id:    SESSION.employee?.id   || null,
+    employee_name:  SESSION.employee?.name || "",
+  }).select().single();
+
+  if (saleErr) { alert("Sale error: " + saleErr.message); return; }
+
+  // If ticket was linked, mark it delivered
+  if (state.cartTicketId) {
+    await updateTicket(state.cartTicketId, {
+      status:    "Delivered",
+      settledAt: new Date().toISOString(),
+    });
+  }
+
+  // If udhar, create credit ledger row
+  if (isUdhar) {
+    await sb.from("udhar").insert({
+      sale_id:        saleData.id,
+      customer_name:  state.udharName,
+      customer_phone: state.udharPhone,
+      total_amount:   Math.max(0, total),
+      amount_paid:    0,
+      balance_due:    Math.max(0, total),
+      payment_history:[],
+      status:         "Outstanding",
+    });
+  }
+
+  // Build receipt object for the modal (uses same shape as before)
+  const sale = {
+    receiptNo:    `INV-${saleData.id}`,
+    date:         saleData.created_at,
+    cashier:      SESSION.employee?.name || "Counter",
+    customer:     state.udharName || "Walk-in",
+    items:        state.cart.map(i => ({...i})),
+    subtotal,
+    labour,
+    tax,
+    discount,
+    total:        Math.max(0, total),
+    payment:      isUdhar ? "Udhar" : state.checkoutPayment,
+  };
+
+  // Reset cart state
+  state.cart           = [];
+  state.cartTicketId   = null;
+  state.cartLabour     = 0;
+  state.cartAdvance    = 0;
+  state.udharName      = "";
+  state.udharPhone     = "";
+  state.checkoutPayment = "Cash";
+  state.modal          = { type: "receipt", sale };
+
+  await load();
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   EVENT DELEGATION
+═══════════════════════════════════════════════════════════════════ */
+/* ═══════════════════════════════════════════════════════════════════
+   EVENT DELEGATION
+═══════════════════════════════════════════════════════════════════ */
+document.addEventListener("click", async event => {
+  const el = event.target.closest(
+    "button,[data-route],[data-add-cart],[data-category]," +
+    "[data-modal],[data-close],[data-settings-tab]," +
+    "[data-pin-key],[data-pp-key],[data-comp],[data-remove-comp]," +
+    "[data-tc-add],[data-tc-remove],[data-tc-decline],[data-tc-confirm]," +
+    "[data-settle-id],[data-action],[data-remove-quick],[data-quick-collect]," +
+    "[data-inv-edit],[data-inv-delete]"
+  );
+  if (!el) return;
+
+    // ── Quick collect from ticket list on POS ────────────────────────
+  if (el.dataset.quickCollect) {
+    const found = state.data.tickets.find(t => String(t.id) === String(el.dataset.quickCollect));
+    if (!found) return;
+    state.cartTicketId = found.id;
+    state.cartAdvance  = Number(found.advance_payment || 0);
+    state.modal        = { type: "ticketCheckout", id: String(found.id) };
+    render(); return;
+  }
+if (el.dataset.removeQuick !== undefined) {
+  const comps = [...(CFG.quick_components || [])];
+  comps.splice(Number(el.dataset.removeQuick), 1);
+  CFG.quick_components = comps;
+  render(); return;
+}
+
+if (el.dataset.action === "add-quick-comp") {
+  const input = document.getElementById("new-comp-input");
+  const val   = input?.value?.trim();
+  if (!val) return;
+  CFG.quick_components = [...(CFG.quick_components || []), val];
+  render(); return;
+}
+
+if (el.dataset.action === "save-quick-comps") {
+  const { error } = await sb.from("shop_config")
+    .update({ quick_components: CFG.quick_components })
+    .eq("id", 1);
+  if (error) { alert("Save failed: " + error.message); return; }
+  alert("Components saved.");
+  await load(); return;
+}
+  // ── Navigation ──────────────────────────────────────────────────
+  if (el.dataset.route) {
+    state.route = el.dataset.route; state.filter = ""; render(); return;
+  }
+  if (el.dataset.settingsTab) {
+    state.settingsTab = el.dataset.settingsTab; render(); return;
+  }
+
+  // ── Theme ────────────────────────────────────────────────────────
+  if (el.dataset.action === "theme") {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    localStorage.setItem("retailos-theme", state.theme);
+    applyBranding(); render(); return;
+  }
+
+  // ── PWA install ──────────────────────────────────────────────────
+  if (el.dataset.action === "install" && state.installPrompt) {
+    state.installPrompt.prompt();
+    state.installPrompt = null; render(); return;
+  }
+
+  // ── Login screen PIN pad ─────────────────────────────────────────
+  if (el.dataset.pinKey !== undefined) {
+    handlePinKey(el.dataset.pinKey); return;
+  }
+  if (el.dataset.action === "skip-login") {
+    SESSION.loginSkipped = true; render(); return;
+  }
+
+  // ── PIN prompt pad ───────────────────────────────────────────────
+  if (el.dataset.ppKey !== undefined) {
+    handlePpKey(el.dataset.ppKey); return;
+  }
+
+  // ── Modal open / close ───────────────────────────────────────────
+  if (el.dataset.modal) {
+    state.modal = { type: el.dataset.modal, id: el.dataset.id };
+    render(); return;
+  }
+  if (el.dataset.close !== undefined) {
+    state.modal = null; render(); return;
+  }
+
+  // ── Cart ─────────────────────────────────────────────────────────
+  if (el.dataset.category) {
+    state.category = el.dataset.category; render(); return;
+  }
+  if (el.dataset.addCart) {
+    addToCart(el.dataset.addCart); return;
+  }
+  if (el.dataset.qty) {
+    updateQty(el.dataset.qty, Number(el.dataset.delta)); return;
+  }
+
+  // ── Checkout ─────────────────────────────────────────────────────
+  if (el.dataset.action === "checkout") {
+    await checkout(); return;
+  }
+
+  // ── Add ticket to cart by ID lookup ─────────────────────────────
+  if (el.dataset.action === "add-ticket-to-cart") {
+    const raw = prompt("Enter Ticket Number (e.g. FP-2026-1234):");
+    if (!raw) return;
+    const found = state.data.tickets.find(
+      t => t.ticket_number.toUpperCase() === raw.trim().toUpperCase()
+    );
+    if (!found) { alert("Ticket not found."); return; }
+    if (["Delivered","Declined"].includes(found.status)) {
+      alert(`Ticket is already marked as ${found.status}.`); return;
+    }
+    state.cartTicketId  = found.id;
+    state.cartAdvance   = Number(found.advance_payment || 0);
+    state.modal         = { type: "ticketCheckout", id: String(found.id) };
+    render(); return;
+  }
+
+  // ── Shift stats ──────────────────────────────────────────────────
+  if (el.dataset.action === "shift-stats") {
+    state.modal = { type: "shiftStats" }; render(); return;
+  }
+  if (el.dataset.action === "print-shift") {
+    printThermal(buildShiftStats()); return;
+  }
+  if (el.dataset.action === "print-receipt") {
+    if (state.modal?.sale) printThermal(buildReceiptSlip(state.modal.sale));
+    return;
+  }
+
+  // ── New sale shortcut from dashboard ────────────────────────────
+  if (el.dataset.action === "new-sale") {
+    state.route = "pos"; render(); return;
+  }
+
+  // ── Repair component tap buttons ─────────────────────────────────
+  if (el.dataset.comp !== undefined) {
+    const name = el.dataset.comp;
+    const sel  = state.modal.selectedComponents || [];
+    const idx  = sel.findIndex(s => s.name === name);
+    if (idx >= 0) sel.splice(idx, 1);
+    else sel.push({ name, tag: "Repaired", price: 0 });
+    state.modal.selectedComponents = sel;
+    render(); return;
+  }
+  if (el.dataset.removeComp !== undefined) {
+    const sel = state.modal.selectedComponents || [];
+    sel.splice(Number(el.dataset.removeComp), 1);
+    state.modal.selectedComponents = sel;
+    render(); return;
+  }
+
+  // ── Ticket checkout: add component inline ────────────────────────
+  if (el.dataset.tcAdd !== undefined) {
+    const name = prompt("Component name:");
+    if (!name) return;
+    const ticket = state.data.tickets.find(t => String(t.id) === String(state.modal?.id));
+    if (ticket) {
+      const comps = [...(ticket.components_noted || [])];
+      comps.push({ name, condition: "New", price: 0 });
+      ticket.components_noted = comps; // local update — saved on confirm
+    }
+    render(); return;
+  }
+  if (el.dataset.tcRemove !== undefined) {
+    const ticket = state.data.tickets.find(t => String(t.id) === String(state.modal?.id));
+    if (ticket) {
+      const comps = [...(ticket.components_noted || [])];
+      comps.splice(Number(el.dataset.tcRemove), 1);
+      ticket.components_noted = comps;
+    }
+    render(); return;
+  }
+
+  // ── Ticket checkout: declined ────────────────────────────────────
+  if (el.dataset.tcDecline !== undefined) {
+    const reason = prompt("Reason customer declined repair:");
+    if (reason === null) return;
+    await updateTicket(state.modal.id, { status: "Declined", declineReason: reason });
+    state.modal = null;
+    await load(); return;
+  }
+
+  // ── Ticket checkout: confirm → add to cart ───────────────────────
+  if (el.dataset.tcConfirm !== undefined) {
+    const ticket  = state.data.tickets.find(t => String(t.id) === String(state.modal?.id));
+    if (!ticket) return;
+    const comps   = ticket.components_noted || [];
+    const priceEls = document.querySelectorAll("[data-tc-price]");
+    priceEls.forEach((inp, i) => {
+      if (comps[i]) comps[i].price = Number(inp.value) || 0;
+    });
+    const labour  = Number(document.getElementById("tc-labour")?.value || 0);
+    const advance = Number(ticket.advance_payment || 0);
+    const parts   = comps.reduce((s, c) => s + Number(c.price || 0), 0);
+    const total   = Math.max(0, parts + labour - advance);
+
+    // Save updated components back to Supabase
+    await updateTicket(ticket.id, { components: comps });
+
+    state.cartLabour   = labour;
+    state.cartAdvance  = advance;
+    state.cartTicketId = ticket.id;
+
+    // Add as single line item in cart
+    state.cart.push({
+      productId:     `ticket-${ticket.id}`,
+      name:          `Repair: ${ticket.device_brand} ${ticket.device_model} (${ticket.ticket_number})`,
+      qty:           1,
+      originalPrice: total,
+      soldPrice:     total,
+      discount:      0,
+      reason:        "",
+      isTicket:      true,
+    });
+    state.modal = null;
+    render(); return;
+  }
+
+  // ── Settle Udhar ─────────────────────────────────────────────────
+  if (el.dataset.settleId) {
+    const udharId = Number(el.dataset.settleId);
+    const amount  = Number(
+      document.querySelector(`[data-settle-amount="${udharId}"]`)?.value
+    );
+    const method  = document.querySelector(
+      `[data-settle-method="${udharId}"]`
+    )?.value || "Cash";
+    if (!amount || amount <= 0) { alert("Enter a valid amount."); return; }
+    openPinPrompt("settle", async () => {
+      await settleUdhar(udharId, amount, method);
+    });
+    return;
+  }
+
+  // ── Open udhar list / return flow ────────────────────────────────
+  if (el.dataset.action === "open-udhar") {
+    state.modal = { type: "udharList" }; render(); return;
+  }
+  if (el.dataset.action === "open-return") {
+    state.modal = { type: "returnFlow" }; render(); return;
+  }
+
+  // ── Inventory ────────────────────────────────────────────────────
+  if (el.dataset.invEdit) {
+    state.modal = { type: "inv-edit", id: el.dataset.invEdit };
+    render(); return;
+  }
+  if (el.dataset.invDelete) {
+    if (!confirm("Delete this item?")) return;
+    const { error } = await sb.from("inventory")
+      .delete().eq("id", Number(el.dataset.invDelete));
+    if (error) { alert("Error: " + error.message); return; }
+    await load(); return;
+  }
+});
+
+/* ── Input ───────────────────────────────────────────────────────── */
+document.addEventListener("input", event => {
+  if (event.target.dataset.filter) {
+    state.filter = event.target.value; render();
+  }
+});
+
+/* ── Change ──────────────────────────────────────────────────────── */
+document.addEventListener("change", async event => {
+  const t = event.target;
+
+  if (t.dataset.action === "role") {
+    state.role = t.value;
+    state.adminModule = can(state.adminModule) ? state.adminModule : "dashboard";
+    render(); return;
+  }
+  if (t.dataset.action === "admin-module") {
+    state.adminModule = t.value; state.filter = ""; render(); return;
+  }
+  if (t.dataset.action === "payment") {
+    state.checkoutPayment = t.value; render(); return;
+  }
+  if (t.dataset.udhar === "name")  { state.udharName  = t.value; return; }
+  if (t.dataset.udhar === "phone") { state.udharPhone = t.value; return; }
+
+  // Component tag change inside repair modal
+  if (t.dataset.compTag !== undefined) {
+    const sel = state.modal?.selectedComponents || [];
+    const idx = Number(t.dataset.compTag);
+    if (sel[idx]) { sel[idx].tag = t.value; }
+    return;
+  }
+});
+
+/* ── Submit ──────────────────────────────────────────────────────── */
+document.addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.target;
+  const data = Object.fromEntries(new FormData(form).entries());
+  const type = form.dataset.form;
+
+  // ── Repair ticket creation ──────────────────────────────────────
+  if (type === "repair") {
+    const sel = state.modal?.selectedComponents || [];
+    const res = await createTicket({
+      customerName:   data.customerName,
+      customerPhone:  data.customerPhone,
+      deviceBrand:    data.deviceBrand,
+      deviceModel:    data.deviceModel,
+      imei:           data.imei,
+      components:     sel.map(s => ({ name: s.name, condition: s.tag, price: 0 })),
+      estimatedQuote: Number(data.estimatedQuote || 0),
+      advance:        Number(data.advance        || 0),
+      advanceMethod:  data.advanceMethod || "",
+      technicianNote: data.technicianNote || "",
+    });
+    if (!res.ok) { alert("Error saving ticket: " + res.error); return; }
+    state.modal = null;
+    printThermal(buildTicketSlip(res.data));
+    await load(); return;
+  }
+
+  // ── Udhar customer info (called from checkout flow) ──────────────
+  if (type === "udharInfo") {
+    state.udharName  = data.udharName;
+    state.udharPhone = data.udharPhone;
+    state.modal      = null;
+    await doCheckout(); return;
+  }
+
+  // ── Return: receipt lookup ────────────────────────────────────────
+  if (type === "return-lookup") {
+    const raw    = data.receiptNo.trim().toUpperCase().replace("INV-", "");
+    const sale   = state.data.sales.find(s => String(s.id) === raw);
+    if (!sale) {
+      state.modal = { type: "returnFlow", notFound: true, receiptNo: data.receiptNo };
+      render(); return;
+    }
+    state.modal = { type: "returnFlow", receiptNo: `INV-${sale.id}` };
+    render(); return;
+  }
+
+  // ── Return: confirm + admin PIN ───────────────────────────────────
+  if (type === "return-confirm") {
+    const saleId   = Number(data.saleId);
+    const sale     = state.data.sales.find(s => s.id === saleId);
+    const items    = sale?.items_sold || [];
+    const returned = items.filter((_, i) => data[`ret_${i}`] !== undefined);
+    const refund   = returned.reduce((s, it) => s + it.sold_price * it.qty, 0);
+    openPinPrompt("return", async () => {
+      await processReturn(saleId, returned, refund, data.refundMethod, data.notes || "");
+    });
+    return;
+  }
+
+  // ── Employee save (requires admin PIN) ───────────────────────────
+  if (type === "employee") {
+    openPinPrompt("admin", async () => {
+      const { error } = await sb.from("employees").insert({
+        name:     data.name,
+        pin_code: String(data.pin_code),
+        role:     data.role || "Cashier",
+        status:   "Active",
+      });
+      if (error) { alert("Error saving employee: " + error.message); return; }
+      state.modal = null;
+      await load();
+    });
+    return;
+  }
+
+  // ── Business settings ─────────────────────────────────────────────
+  if (type === "settings") {
+    const updates = {};
+    // Logo upload — convert to base64 and store in shop_config
+const logoFile = form.querySelector('[name="logo"]')?.files?.[0];
+if (logoFile) {
+  const base64 = await new Promise(res => {
+    const r = new FileReader();
+    r.onload = () => res(r.result);
+    r.readAsDataURL(logoFile);
+  });
+  updates.shop_logo = base64;
+}
+    if (data.name)          updates.shop_name    = data.name;
+    if (data.address)       updates.shop_address = data.address;
+    if (data.phone)         updates.shop_phone   = data.phone;
+    if (data.primaryColor)  updates.primary_color   = data.primaryColor;
+    if (data.secondaryColor)updates.secondary_color = data.secondaryColor;
+    if (data.currency)      updates.currency     = data.currency;
+    if (data.taxRate)       updates.tax_rate     = Number(data.taxRate);
+    if (data.receiptFooter) updates.terms_text   = data.receiptFooter;
+    const { error } = await sb.from("shop_config").update(updates).eq("id", 1);
+    if (error) { alert("Settings error: " + error.message); return; }
+    state.modal = null;
+    await load(); return;
+  }
+
+  // ── Price override ────────────────────────────────────────────────
+  if (type === "override") {
+    const item = state.cart.find(i => i.productId === state.modal?.id);
+    if (item) {
+      item.soldPrice = Number(data.soldPrice);
+      item.discount  = Math.max(0, item.originalPrice - item.soldPrice);
+      item.reason    = data.reason;
+    }
+    state.modal = null; render(); return;
+  }
+if (type === "inv-add") {
+    const { error } = await sb.from("inventory").insert({
+      name:     data.name,
+      sku:      data.sku      || "",
+      category: data.category || "General",
+      price:    Number(data.price  || 0),
+      cost:     Number(data.cost   || 0),
+      qty:      Number(data.qty    || 0),
+      min_qty:  Number(data.min_qty|| 0),
+    });
+    if (error) { alert("Error: " + error.message); return; }
+    state.modal = null;
+    await load(); return;
+  }
+
+  if (type === "inv-edit") {
+    const { error } = await sb.from("inventory").update({
+      name:     data.name,
+      sku:      data.sku,
+      category: data.category,
+      price:    Number(data.price),
+      cost:     Number(data.cost),
+      qty:      Number(data.qty),
+      min_qty:  Number(data.min_qty),
+    }).eq("id", Number(data.id));
+    if (error) { alert("Error: " + error.message); return; }
+    state.modal = null;
+    await load(); return;
+  }
+  state.modal = null;
+  await load();
+});
+
+/* ── Boot ─────────────────────────────────────────────────────────── */
+window.addEventListener("online",  () => { state.online = true;  render(); });
+window.addEventListener("offline", () => { state.online = false; render(); });
+window.addEventListener("beforeinstallprompt", e => {
+  e.preventDefault(); state.installPrompt = e; render();
+});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js");
+
+await load(); // single boot call — no seed, no IndexedDB
