@@ -4,8 +4,8 @@
 ═══════════════════════════════════════════════════════════════════ */
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js/+esm";
 
-const SUPABASE_URL  = "https://kxmovywgshyltwusghhj.supabase.co";   // e.g. https://xxxx.supabase.co
-const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt4bW92eXdnc2h5bHR3dXNnaGhqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExODM2OTIsImV4cCI6MjA5Njc1OTY5Mn0.JGDedCaow_Vg5Pk5RC6XprzKmRsaCCUNGWg1TaWAGLg";
+const SUPABASE_URL  = "https://dcngwbxammifcvkxyina.supabase.co";   // e.g. https://xxxx.supabase.co
+const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRjbmd3YnhhbW1pZmN2a3h5aW5hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExOTkzMDYsImV4cCI6MjA5Njc3NTMwNn0.i3YpZtLV_wba3mDBfeq9hdBy75EE-j_hHAMg8mLod68";
 const sb            = createClient(SUPABASE_URL, SUPABASE_ANON);
 
 const money  = (v, sym = "Rs.") => `${sym} ${Number(v||0).toLocaleString(undefined,{maximumFractionDigits:0})}`;
